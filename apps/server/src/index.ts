@@ -1,23 +1,90 @@
 import { initDatabase, insertEvent, getFilterOptions, getRecentEvents, updateEventHITLResponse } from './db';
-import type { HookEvent, HumanInTheLoopResponse } from './types';
-import { 
-  createTheme, 
-  updateThemeById, 
-  getThemeById, 
-  searchThemes, 
-  deleteThemeById, 
-  exportThemeById, 
+import type { HookEvent, HumanInTheLoopResponse, UnifiedEvent, ClientSubscription } from './types';
+import { hookEventToUnified, validateUnifiedEvent } from './types';
+import {
+  createTheme,
+  updateThemeById,
+  getThemeById,
+  searchThemes,
+  deleteThemeById,
+  exportThemeById,
   importTheme,
-  getThemeStats 
+  getThemeStats
 } from './theme';
 
 // Initialize database
 initDatabase();
 
-// Store WebSocket clients
-const wsClients = new Set<any>();
+// ─── In-Memory Event Buffer ────────────────────────────────
+// Stores last 500 unified events for reconnection catch-up
+const EVENT_BUFFER_SIZE = 500;
+const eventBuffer: UnifiedEvent[] = [];
 
-// Helper function to send response to agent via WebSocket
+function addToEventBuffer(event: UnifiedEvent): void {
+  eventBuffer.push(event);
+  if (eventBuffer.length > EVENT_BUFFER_SIZE) {
+    eventBuffer.shift();
+  }
+}
+
+// ─── WebSocket Client Management ───────────────────────────
+// Map from ws -> subscription filter
+const wsClients = new Map<any, ClientSubscription>();
+
+/** Check if client should receive this event based on its subscription */
+function shouldClientReceive(subscription: ClientSubscription, event: UnifiedEvent): boolean {
+  if (!subscription.sourceApp) return true; // No filter = receive all
+  return event.sourceApp === subscription.sourceApp;
+}
+
+/** Broadcast a unified event to all subscribed WebSocket clients */
+function broadcastUnifiedEvent(event: UnifiedEvent): void {
+  addToEventBuffer(event);
+  const message = JSON.stringify({ type: 'unified_event', data: event });
+  wsClients.forEach((subscription, client) => {
+    if (!shouldClientReceive(subscription, event)) return;
+    try {
+      client.send(message);
+    } catch {
+      wsClients.delete(client);
+    }
+  });
+}
+
+/** Broadcast a legacy hook event to all WebSocket clients (backward compat) */
+function broadcastHookEvent(savedEvent: HookEvent): void {
+  // Broadcast in legacy format
+  const legacyMessage = JSON.stringify({ type: 'event', data: savedEvent });
+  wsClients.forEach((_subscription, client) => {
+    try {
+      client.send(legacyMessage);
+    } catch {
+      wsClients.delete(client);
+    }
+  });
+
+  // Also broadcast as unified event (for new consumers)
+  const unified = hookEventToUnified(savedEvent);
+  broadcastUnifiedEvent(unified);
+}
+
+// ─── Auth Helper ───────────────────────────────────────────
+const API_TOKEN = process.env.API_TOKEN || ''; // Empty = no auth required
+
+function checkAuth(req: Request, headers: Record<string, string>): Response | null {
+  if (!API_TOKEN) return null; // No auth configured
+  const authHeader = req.headers.get('Authorization');
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  if (token !== API_TOKEN) {
+    return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+      status: 401,
+      headers: { ...headers, 'Content-Type': 'application/json' },
+    });
+  }
+  return null;
+}
+
+// ─── HITL WebSocket Helper ─────────────────────────────────
 async function sendResponseToAgent(
   wsUrl: string,
   response: HumanInTheLoopResponse
@@ -49,7 +116,6 @@ async function sendResponseToAgent(
           ws!.send(JSON.stringify(response));
           console.log('[HITL] Response sent successfully');
 
-          // Wait longer to ensure message fully transmits before closing
           setTimeout(() => {
             cleanup();
             if (!isResolved) {
@@ -80,7 +146,6 @@ async function sendResponseToAgent(
         console.log('[HITL] WebSocket connection closed');
       };
 
-      // Timeout after 5 seconds
       setTimeout(() => {
         if (!isResolved) {
           console.error('[HITL] Timeout sending response to agent');
@@ -101,52 +166,40 @@ async function sendResponseToAgent(
   });
 }
 
-// Create Bun server with HTTP and WebSocket support
+// ─── Server ────────────────────────────────────────────────
 const server = Bun.serve({
   port: parseInt(process.env.SERVER_PORT || '4000'),
-  
+
   async fetch(req: Request) {
     const url = new URL(req.url);
-    
+
     // Handle CORS
     const headers = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     };
-    
+
     // Handle preflight
     if (req.method === 'OPTIONS') {
       return new Response(null, { headers });
     }
-    
-    // POST /events - Receive new events
+
+    // ─── POST /events — Legacy CC hook events ──────────────
     if (url.pathname === '/events' && req.method === 'POST') {
       try {
-        const event: HookEvent = await req.json();
-        
-        // Validate required fields
+        const event = await req.json() as HookEvent;
+
         if (!event.source_app || !event.session_id || !event.hook_event_type || !event.payload) {
           return new Response(JSON.stringify({ error: 'Missing required fields' }), {
             status: 400,
             headers: { ...headers, 'Content-Type': 'application/json' }
           });
         }
-        
-        // Insert event into database
+
         const savedEvent = insertEvent(event);
-        
-        // Broadcast to all WebSocket clients
-        const message = JSON.stringify({ type: 'event', data: savedEvent });
-        wsClients.forEach(client => {
-          try {
-            client.send(message);
-          } catch (err) {
-            // Client disconnected, remove from set
-            wsClients.delete(client);
-          }
-        });
-        
+        broadcastHookEvent(savedEvent);
+
         return new Response(JSON.stringify(savedEvent), {
           headers: { ...headers, 'Content-Type': 'application/json' }
         });
@@ -158,16 +211,54 @@ const server = Bun.serve({
         });
       }
     }
-    
-    // GET /events/filter-options - Get available filter options
+
+    // ─── POST /api/events — Unified event endpoint (O-3) ───
+    if (url.pathname === '/api/events' && req.method === 'POST') {
+      const authError = checkAuth(req, headers);
+      if (authError) return authError;
+
+      try {
+        const body = await req.json();
+        const events: any[] = Array.isArray(body) ? body : [body];
+        let received = 0;
+
+        for (const raw of events) {
+          // Assign ID and timestamp if missing
+          if (!raw.id) raw.id = crypto.randomUUID();
+          if (!raw.timestamp) raw.timestamp = new Date().toISOString();
+
+          const validation = validateUnifiedEvent(raw);
+          if (!validation.valid) {
+            console.warn(`[/api/events] Skipping invalid event: ${validation.error}`);
+            continue;
+          }
+
+          const event = raw as UnifiedEvent;
+          broadcastUnifiedEvent(event);
+          received++;
+        }
+
+        return new Response(JSON.stringify({ received }), {
+          headers: { ...headers, 'Content-Type': 'application/json' }
+        });
+      } catch (error) {
+        console.error('Error processing /api/events:', error);
+        return new Response(JSON.stringify({ error: 'Invalid request body' }), {
+          status: 400,
+          headers: { ...headers, 'Content-Type': 'application/json' }
+        });
+      }
+    }
+
+    // ─── GET /events/filter-options ────────────────────────
     if (url.pathname === '/events/filter-options' && req.method === 'GET') {
       const options = getFilterOptions();
       return new Response(JSON.stringify(options), {
         headers: { ...headers, 'Content-Type': 'application/json' }
       });
     }
-    
-    // GET /events/recent - Get recent events
+
+    // ─── GET /events/recent ────────────────────────────────
     if (url.pathname === '/events/recent' && req.method === 'GET') {
       const limit = parseInt(url.searchParams.get('limit') || '300');
       const events = getRecentEvents(limit);
@@ -176,15 +267,14 @@ const server = Bun.serve({
       });
     }
 
-    // POST /events/:id/respond - Respond to HITL request
+    // ─── POST /events/:id/respond — HITL ───────────────────
     if (url.pathname.match(/^\/events\/\d+\/respond$/) && req.method === 'POST') {
       const id = parseInt(url.pathname.split('/')[2]);
 
       try {
-        const response: HumanInTheLoopResponse = await req.json();
+        const response = await req.json() as HumanInTheLoopResponse;
         response.respondedAt = Date.now();
 
-        // Update event in database
         const updatedEvent = updateEventHITLResponse(id, response);
 
         if (!updatedEvent) {
@@ -194,7 +284,6 @@ const server = Bun.serve({
           });
         }
 
-        // Send response to agent via WebSocket
         if (updatedEvent.humanInTheLoop?.responseWebSocketUrl) {
           try {
             await sendResponseToAgent(
@@ -203,16 +292,14 @@ const server = Bun.serve({
             );
           } catch (error) {
             console.error('Failed to send response to agent:', error);
-            // Don't fail the request if we can't reach the agent
           }
         }
 
-        // Broadcast updated event to all connected clients
         const message = JSON.stringify({ type: 'event', data: updatedEvent });
-        wsClients.forEach(client => {
+        wsClients.forEach((_sub, client) => {
           try {
             client.send(message);
-          } catch (err) {
+          } catch {
             wsClients.delete(client);
           }
         });
@@ -229,14 +316,13 @@ const server = Bun.serve({
       }
     }
 
-    // Theme API endpoints
-    
-    // POST /api/themes - Create a new theme
+    // ─── Theme API endpoints ───────────────────────────────
+
     if (url.pathname === '/api/themes' && req.method === 'POST') {
       try {
         const themeData = await req.json();
         const result = await createTheme(themeData);
-        
+
         const status = result.success ? 201 : 400;
         return new Response(JSON.stringify(result), {
           status,
@@ -244,17 +330,16 @@ const server = Bun.serve({
         });
       } catch (error) {
         console.error('Error creating theme:', error);
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Invalid request body' 
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'Invalid request body'
         }), {
           status: 400,
           headers: { ...headers, 'Content-Type': 'application/json' }
         });
       }
     }
-    
-    // GET /api/themes - Search themes
+
     if (url.pathname === '/api/themes' && req.method === 'GET') {
       const query = {
         query: url.searchParams.get('query') || undefined,
@@ -265,26 +350,47 @@ const server = Bun.serve({
         limit: url.searchParams.get('limit') ? parseInt(url.searchParams.get('limit')!) : undefined,
         offset: url.searchParams.get('offset') ? parseInt(url.searchParams.get('offset')!) : undefined,
       };
-      
+
       const result = await searchThemes(query);
       return new Response(JSON.stringify(result), {
         headers: { ...headers, 'Content-Type': 'application/json' }
       });
     }
-    
-    // GET /api/themes/:id - Get a specific theme
+
     if (url.pathname.startsWith('/api/themes/') && req.method === 'GET') {
+      // Check for export first
+      if (url.pathname.match(/^\/api\/themes\/[^\/]+\/export$/)) {
+        const id = url.pathname.split('/')[3]!;
+
+        const result = await exportThemeById(id);
+        if (!result.success) {
+          const status = result.error?.includes('not found') ? 404 : 400;
+          return new Response(JSON.stringify(result), {
+            status,
+            headers: { ...headers, 'Content-Type': 'application/json' }
+          });
+        }
+
+        return new Response(JSON.stringify(result.data), {
+          headers: {
+            ...headers,
+            'Content-Type': 'application/json',
+            'Content-Disposition': `attachment; filename="${result.data.theme.name}.json"`
+          }
+        });
+      }
+
       const id = url.pathname.split('/')[3];
       if (!id) {
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Theme ID is required' 
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'Theme ID is required'
         }), {
           status: 400,
           headers: { ...headers, 'Content-Type': 'application/json' }
         });
       }
-      
+
       const result = await getThemeById(id);
       const status = result.success ? 200 : 404;
       return new Response(JSON.stringify(result), {
@@ -292,24 +398,23 @@ const server = Bun.serve({
         headers: { ...headers, 'Content-Type': 'application/json' }
       });
     }
-    
-    // PUT /api/themes/:id - Update a theme
+
     if (url.pathname.startsWith('/api/themes/') && req.method === 'PUT') {
       const id = url.pathname.split('/')[3];
       if (!id) {
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Theme ID is required' 
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'Theme ID is required'
         }), {
           status: 400,
           headers: { ...headers, 'Content-Type': 'application/json' }
         });
       }
-      
+
       try {
         const updates = await req.json();
         const result = await updateThemeById(id, updates);
-        
+
         const status = result.success ? 200 : 400;
         return new Response(JSON.stringify(result), {
           status,
@@ -317,69 +422,45 @@ const server = Bun.serve({
         });
       } catch (error) {
         console.error('Error updating theme:', error);
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Invalid request body' 
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'Invalid request body'
         }), {
           status: 400,
           headers: { ...headers, 'Content-Type': 'application/json' }
         });
       }
     }
-    
-    // DELETE /api/themes/:id - Delete a theme
+
     if (url.pathname.startsWith('/api/themes/') && req.method === 'DELETE') {
       const id = url.pathname.split('/')[3];
       if (!id) {
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Theme ID is required' 
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'Theme ID is required'
         }), {
           status: 400,
           headers: { ...headers, 'Content-Type': 'application/json' }
         });
       }
-      
+
       const authorId = url.searchParams.get('authorId');
       const result = await deleteThemeById(id, authorId || undefined);
-      
+
       const status = result.success ? 200 : (result.error?.includes('not found') ? 404 : 403);
       return new Response(JSON.stringify(result), {
         status,
         headers: { ...headers, 'Content-Type': 'application/json' }
       });
     }
-    
-    // GET /api/themes/:id/export - Export a theme
-    if (url.pathname.match(/^\/api\/themes\/[^\/]+\/export$/) && req.method === 'GET') {
-      const id = url.pathname.split('/')[3];
-      
-      const result = await exportThemeById(id);
-      if (!result.success) {
-        const status = result.error?.includes('not found') ? 404 : 400;
-        return new Response(JSON.stringify(result), {
-          status,
-          headers: { ...headers, 'Content-Type': 'application/json' }
-        });
-      }
-      
-      return new Response(JSON.stringify(result.data), {
-        headers: { 
-          ...headers, 
-          'Content-Type': 'application/json',
-          'Content-Disposition': `attachment; filename="${result.data.theme.name}.json"`
-        }
-      });
-    }
-    
-    // POST /api/themes/import - Import a theme
+
     if (url.pathname === '/api/themes/import' && req.method === 'POST') {
       try {
         const importData = await req.json();
         const authorId = url.searchParams.get('authorId');
-        
+
         const result = await importTheme(importData, authorId || undefined);
-        
+
         const status = result.success ? 201 : 400;
         return new Response(JSON.stringify(result), {
           status,
@@ -387,65 +468,97 @@ const server = Bun.serve({
         });
       } catch (error) {
         console.error('Error importing theme:', error);
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Invalid import data' 
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'Invalid import data'
         }), {
           status: 400,
           headers: { ...headers, 'Content-Type': 'application/json' }
         });
       }
     }
-    
-    // GET /api/themes/stats - Get theme statistics
+
     if (url.pathname === '/api/themes/stats' && req.method === 'GET') {
       const result = await getThemeStats();
       return new Response(JSON.stringify(result), {
         headers: { ...headers, 'Content-Type': 'application/json' }
       });
     }
-    
-    // WebSocket upgrade
+
+    // ─── WebSocket upgrade ─────────────────────────────────
     if (url.pathname === '/stream') {
       const success = server.upgrade(req);
       if (success) {
         return undefined;
       }
     }
-    
+
     // Default response
     return new Response('Multi-Agent Observability Server', {
       headers: { ...headers, 'Content-Type': 'text/plain' }
     });
   },
-  
+
   websocket: {
     open(ws) {
       console.log('WebSocket client connected');
-      wsClients.add(ws);
-      
-      // Send recent events on connection
+      wsClients.set(ws, {}); // Default: no filter
+
+      // Send recent DB events (legacy format) on connection
       const events = getRecentEvents(300);
       ws.send(JSON.stringify({ type: 'initial', data: events }));
+
+      // Send buffered unified events (last 100) for reconnection catch-up
+      const catchUp = eventBuffer.slice(-100);
+      if (catchUp.length > 0) {
+        ws.send(JSON.stringify({ type: 'initial_unified', data: catchUp }));
+      }
     },
-    
+
     message(ws, message) {
-      // Handle any client messages if needed
+      try {
+        const parsed = JSON.parse(String(message));
+
+        // Handle subscription filter
+        if (parsed.action === 'subscribe') {
+          const subscription: ClientSubscription = {};
+          if (parsed.sourceApp && typeof parsed.sourceApp === 'string') {
+            subscription.sourceApp = parsed.sourceApp;
+          }
+          wsClients.set(ws, subscription);
+          console.log(`[WS] Client subscribed: sourceApp=${subscription.sourceApp || '*'}`);
+
+          // Acknowledge subscription
+          ws.send(JSON.stringify({
+            type: 'subscribed',
+            data: { sourceApp: subscription.sourceApp || null }
+          }));
+          return;
+        }
+
+        // Handle unsubscribe (reset to all)
+        if (parsed.action === 'unsubscribe') {
+          wsClients.set(ws, {});
+          console.log('[WS] Client unsubscribed (receiving all events)');
+          ws.send(JSON.stringify({ type: 'subscribed', data: { sourceApp: null } }));
+          return;
+        }
+      } catch {
+        // Not JSON or malformed — ignore
+      }
       console.log('Received message:', message);
     },
-    
+
     close(ws) {
       console.log('WebSocket client disconnected');
-      wsClients.delete(ws);
-    },
-    
-    error(ws, error) {
-      console.error('WebSocket error:', error);
       wsClients.delete(ws);
     }
   }
 });
 
-console.log(`🚀 Server running on http://localhost:${server.port}`);
-console.log(`📊 WebSocket endpoint: ws://localhost:${server.port}/stream`);
-console.log(`📮 POST events to: http://localhost:${server.port}/events`);
+console.log(`Server running on http://localhost:${server.port}`);
+console.log(`WebSocket endpoint: ws://localhost:${server.port}/stream`);
+console.log(`POST hook events to: http://localhost:${server.port}/events`);
+console.log(`POST unified events to: http://localhost:${server.port}/api/events`);
+
+export { server, eventBuffer, wsClients, broadcastUnifiedEvent, broadcastHookEvent };

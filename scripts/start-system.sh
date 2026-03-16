@@ -18,10 +18,12 @@ PROJECT_ROOT="$( cd "$SCRIPT_DIR/.." && pwd )"
 # Read ports from environment variables or use defaults
 SERVER_PORT=${SERVER_PORT:-4000}
 CLIENT_PORT=${CLIENT_PORT:-5173}
+ENABLE_DASHBOARD=${ENABLE_DASHBOARD:-false}
 
 echo -e "${BLUE}Configuration:${NC}"
 echo -e "  Server Port: ${GREEN}$SERVER_PORT${NC}"
 echo -e "  Client Port: ${GREEN}$CLIENT_PORT${NC}"
+echo -e "  Dashboard:   ${GREEN}$ENABLE_DASHBOARD${NC}"
 
 # Function to kill processes on a port
 kill_port() {
@@ -50,9 +52,8 @@ kill_port() {
     fi
 }
 
-# Kill any existing processes on our ports
+# Kill any existing processes on server port
 kill_port $SERVER_PORT "server"
-kill_port $CLIENT_PORT "client"
 
 # Start server
 echo -e "\n${GREEN}Starting server on port $SERVER_PORT...${NC}"
@@ -70,34 +71,46 @@ for i in {1..10}; do
     sleep 1
 done
 
-# Start client
-echo -e "\n${GREEN}Starting client on port $CLIENT_PORT...${NC}"
-cd "$PROJECT_ROOT/apps/client"
-VITE_PORT=$CLIENT_PORT bun run dev &
-CLIENT_PID=$!
+# Conditionally start client dashboard
+CLIENT_PID=""
+if [ "$ENABLE_DASHBOARD" = "true" ]; then
+    kill_port $CLIENT_PORT "client"
 
-# Wait for client to be ready
-echo -e "${YELLOW}Waiting for client to start...${NC}"
-for i in {1..10}; do
-    if curl -s http://localhost:$CLIENT_PORT >/dev/null 2>&1; then
-        echo -e "${GREEN}✅ Client is ready!${NC}"
-        break
-    fi
-    sleep 1
-done
+    echo -e "\n${GREEN}Starting client on port $CLIENT_PORT...${NC}"
+    cd "$PROJECT_ROOT/apps/client"
+    VITE_PORT=$CLIENT_PORT bun run dev &
+    CLIENT_PID=$!
+
+    # Wait for client to be ready
+    echo -e "${YELLOW}Waiting for client to start...${NC}"
+    for i in {1..10}; do
+        if curl -s http://localhost:$CLIENT_PORT >/dev/null 2>&1; then
+            echo -e "${GREEN}✅ Client is ready!${NC}"
+            break
+        fi
+        sleep 1
+    done
+else
+    echo -e "\n${YELLOW}Dashboard disabled (set ENABLE_DASHBOARD=true to enable)${NC}"
+fi
 
 # Display status
 echo -e "\n${BLUE}============================================${NC}"
 echo -e "${GREEN}✅ Multi-Agent Observability System Started${NC}"
 echo -e "${BLUE}============================================${NC}"
 echo
-echo -e "🖥️  Client URL: ${GREEN}http://localhost:$CLIENT_PORT${NC}"
+if [ "$ENABLE_DASHBOARD" = "true" ]; then
+    echo -e "🖥️  Client URL: ${GREEN}http://localhost:$CLIENT_PORT${NC}"
+fi
 echo -e "🔌 Server API: ${GREEN}http://localhost:$SERVER_PORT${NC}"
 echo -e "📡 WebSocket: ${GREEN}ws://localhost:$SERVER_PORT/stream${NC}"
+echo -e "📮 Unified API: ${GREEN}http://localhost:$SERVER_PORT/api/events${NC}"
 echo
 echo -e "📝 Process IDs:"
 echo -e "   Server PID: ${YELLOW}$SERVER_PID${NC}"
-echo -e "   Client PID: ${YELLOW}$CLIENT_PID${NC}"
+if [ -n "$CLIENT_PID" ]; then
+    echo -e "   Client PID: ${YELLOW}$CLIENT_PID${NC}"
+fi
 echo
 echo -e "To stop the system, run: ${YELLOW}./scripts/reset-system.sh${NC}"
 echo -e "To test the system, run: ${YELLOW}./scripts/test-system.sh${NC}"
@@ -108,7 +121,9 @@ echo -e "${BLUE}Press Ctrl+C to stop both processes${NC}"
 cleanup() {
     echo -e "\n${YELLOW}Shutting down...${NC}"
     kill $SERVER_PID 2>/dev/null
-    kill $CLIENT_PID 2>/dev/null
+    if [ -n "$CLIENT_PID" ]; then
+        kill $CLIENT_PID 2>/dev/null
+    fi
     echo -e "${GREEN}✅ Stopped all processes${NC}"
     exit 0
 }
@@ -116,5 +131,9 @@ cleanup() {
 # Set up trap to cleanup on Ctrl+C
 trap cleanup INT
 
-# Wait for both processes
-wait $SERVER_PID $CLIENT_PID
+# Wait for processes
+if [ -n "$CLIENT_PID" ]; then
+    wait $SERVER_PID $CLIENT_PID
+else
+    wait $SERVER_PID
+fi

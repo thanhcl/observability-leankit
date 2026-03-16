@@ -6,6 +6,7 @@ set quiet
 
 server_port := env("SERVER_PORT", "4000")
 client_port := env("CLIENT_PORT", "5173")
+enable_dashboard := env("ENABLE_DASHBOARD", "false")
 project_root := justfile_directory()
 
 # List available recipes
@@ -15,8 +16,9 @@ default:
 # ─── System ──────────────────────────────────────────────
 
 # Start server + client (foreground, Ctrl+C to stop)
+# Set ENABLE_DASHBOARD=true to also start Vue dev server
 start:
-    ./scripts/start-system.sh
+    ENABLE_DASHBOARD={{enable_dashboard}} ./scripts/start-system.sh
 
 # Stop all processes and clean up
 stop:
